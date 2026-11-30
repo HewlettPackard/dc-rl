@@ -30,6 +30,7 @@ PLANNERS = {   # name in the results: (label, colour, marker)
     'mpc_fc_step_med_nobundle': ('MPC, unbundled', '#d62728', 's'),
     'mpc_fc_class_med': ('MPC, option 1', '#ff7f0e', '^'),
     'dual_fc_class_med': ('Dual, option 1 (parallel)', '#2ca02c', 'D'),
+    'mpc_region_fc_class_med': ('Regional MPC, option 1', '#8c564b', 'P'),
 }
 REFS = {'origin': ('origin (no shifting)', '#7f7f7f', 'x'), 'merit': ('merit heuristic', '#9467bd', 'v'),
         'milp_replay': ('MILP (perfect foresight)', '#000000', '*')}

@@ -6,6 +6,7 @@ would understate the cost); then the MPC is reset on that state and one decision
 process, so peak memory is clean; appends one JSON line to --out.
 
     python scripts/one_step_timing.py --scenario n20 --method bundled --out <jsonl>
+    (methods: bundled, nobundle, class = MPC option 1, dual_class = dual option 1, region_class = regional MPC)
 """
 import argparse
 import json
@@ -23,7 +24,8 @@ import numpy as np
 METHODS = {'bundled': dict(future_arrivals='step_median', per_job=False),
            'nobundle': dict(future_arrivals='step_median_jobs', per_job=True),
            'class': dict(future_arrivals='step_median_class', per_job=False),          # option 1, joint LP
-           'dual_class': dict(future_arrivals='step_median_class', warm='last')}       # option 1, price coordination
+           'dual_class': dict(future_arrivals='step_median_class', warm='last'),       # option 1, price coordination
+           'region_class': dict(future_arrivals='step_median_class')}                  # option 1, joint LP over regions
 
 
 def main():
@@ -63,6 +65,10 @@ def main():
             from geo_mpc_forecast import ForecastDualPolicy
             pol = ForecastDualPolicy(window_h=24, levels=4, admission='latest', workers=args.workers,
                                      **METHODS[args.method])
+        elif args.method == 'region_class':
+            from geo_mpc_regional import RegionalMPCPolicy
+            pol = RegionalMPCPolicy(window_h=24, levels=4, admission='latest', time_limit=args.time_limit,
+                                    workers=args.workers, **METHODS[args.method])
         else:
             pol = ForecastMPCPolicy(window_h=24, levels=4, admission='latest', time_limit=args.time_limit, workers=args.workers,
                                     **METHODS[args.method])
