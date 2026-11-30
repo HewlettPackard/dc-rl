@@ -139,7 +139,7 @@ def main():
     np.random.seed(1)
     geo.reset()
     idx = ScreenedIndexPolicy(mode='nominal', sigma24=0.0)
-    mpc = JointMPCPolicy()
+    mpc = JointMPCPolicy(coord_every=4, arrivals='past_hour')  # the same bundles as the index curves
     idx.reset(geo)
     mpc.reset(geo)
     for _ in range(8):

@@ -67,6 +67,7 @@ JOB_DEFAULTS = {
     'cap': 1.0,                # max committed load per site (fraction of capacity)
     'jobs_file': JOBS_FILE,
     'routing': 'pool',         # 'pool' or 'site_queue' (see the module docstring)
+    'record_steps': False,     # keep a per-step log for figures (step_log(): CI, load, battery, setpoint, CO2, routing)
 }
 ROUTING_MODES = ('pool', 'site_queue')
 
@@ -158,6 +159,14 @@ class GeoJobsDC(GeoSustainDC):
         self._arrive()
         self.totals = {'co2_kg': 0.0, 'energy_mwh': 0.0, 'it_mwh': 0.0, 'hvac_mwh': 0.0, 'water_l': 0.0}
         self.util_history = []
+        if self.job_cfg['record_steps']:
+            names = [str(c['location']).split(':')[1] if ':' in str(c['location']) else str(c['location'])
+                     for c in self.site_configs]
+            self.log_regions = sorted(set(names))
+            self.site_region = np.array([self.log_regions.index(r) for r in names])
+            R = len(self.log_regions)
+            self._log = {k: [] for k in ('ci', 'util', 'soc', 'setpoint', 'co2_kg', 'routed')}
+            self._routed_now = np.zeros((R, R))
         return obs
 
     def _make_jobs(self):
@@ -316,6 +325,9 @@ class GeoJobsDC(GeoSustainDC):
         dest[bad] = self.origin[arr[bad]]
         self.site[arr] = dest
         self._groups = None
+        if self.job_cfg['record_steps'] and len(arr):
+            np.add.at(self._routed_now, (self.site_region[self.origin[arr]], self.site_region[dest]),
+                      self.power_w[arr] * self.dur[arr])
 
     def start_local(self, starts):
         """Start queued jobs at their own sites. `starts`: per site, a list of queued jobs to start now (tried in
@@ -367,6 +379,15 @@ class GeoJobsDC(GeoSustainDC):
             self.totals['it_mwh'] += common['dc_ITE_total_power_kW'] * STEP_HOURS / 1e3
             self.totals['hvac_mwh'] += common['dc_HVAC_total_power_kW'] * STEP_HOURS / 1e3
             self.totals['water_l'] += common['dc_water_usage']
+        if self.job_cfg['record_steps']:
+            g = lambda k: np.array([c.get(k, np.nan) for c in site_info], dtype=float)  # noqa: E731
+            self._log['ci'].append(g('bat_avg_CI'))
+            self._log['util'].append(np.asarray(u, dtype=float))
+            self._log['soc'].append(g('bat_SOC'))
+            self._log['setpoint'].append(g('dc_crac_setpoint'))
+            self._log['co2_kg'].append(g('bat_CO2_footprint') / 1e3)
+            self._log['routed'].append(self._routed_now)
+            self._routed_now = np.zeros_like(self._routed_now)
         self.t += 1
         a = self.active
         done = a[(self.status[a] == 2) & (self.end_step[a] <= self.t)]
@@ -378,6 +399,18 @@ class GeoJobsDC(GeoSustainDC):
         truncated |= self.t >= self.horizon
         info = {'sites': site_info, 'utilization': u}
         return {'sites': site_obs}, reward, False, truncated, info
+
+    def step_log(self):
+        """The per-step log (record_steps=True): arrays (steps, sites) for ci (g/kWh, true), util, soc, setpoint,
+        co2_kg; routed (steps, regions, regions): job work (W x steps) routed from origin region to destination
+        region in each step; plus the region names and each site's region index."""
+        if not self.job_cfg['record_steps']:
+            return None
+        out = {k: np.array(v) for k, v in self._log.items()}
+        out['regions'] = np.array(self.log_regions)
+        out['site_region'] = self.site_region
+        out['capacity_mw'] = np.asarray(self.capacity_mw, dtype=float)
+        return out
 
     def episode_metrics(self):
         started = self.status >= 2

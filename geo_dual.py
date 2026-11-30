@@ -102,11 +102,25 @@ def _master(cols, B, M):
             A[N:, k] = c[1]
             k += 1
     A[N:, ncol:] = np.eye(B)
-    res = linprog(cost, A_eq=A, b_eq=np.r_[np.ones(N), np.ones(B)], bounds=(0, None), method='highs')
+    # Costs mix CO2 with the large lateness / overflow penalties and the unrouted cost M: solve with costs scaled
+    # to max |cost| = 1 (the solution is the same; the duals are scaled back), and fall back to the other HiGHS
+    # algorithms on a numerical failure.
+    scale = float(np.max(np.abs(cost))) or 1.0
+    b = np.r_[np.ones(N), np.ones(B)]
+    res = None
+    for method in ('highs', 'highs-ds', 'highs-ipm'):
+        res = linprog(cost / scale, A_eq=A, b_eq=b, bounds=(0, None), method=method)
+        if res.status == 0:
+            res.fun = float(res.fun) * scale
+            res.eqlin.marginals = np.asarray(res.eqlin.marginals) * scale
+            break
     return res, sizes
 
 
 class DualPolicy(JointMPCPolicy):
+    COORD_EVERY = 4        # hourly coordination (its targets are one hour of the bundles' work; JointMPCPolicy: 1)
+    ARRIVALS = 'past_hour'  # the past hour's arrivals stand in for the coming hour's (JointMPCPolicy: 'current')
+
     def __init__(self, max_rounds=40, gap=1e-4, big_m=None, warm='none', **kw):
         super().__init__(**kw)
         if warm not in WARM:

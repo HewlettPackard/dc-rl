@@ -10,8 +10,15 @@ Methods (all on the same episode: same jobs, CI and weather for a given seed):
                                site's whole refined forecast (refine='measure'; sites failing the linearity guard
                                still get the whole forecast)
     index_full                 every site uses the refined forecast and the fine curve (full information)
-    mpc                        B1, JointMPCPolicy (nominal forecasts); --time_limit caps each hourly joint LP
-    mpc_full                   B1 with the refined forecasts
+    mpc                        B1, JointMPCPolicy (nominal forecasts): joint LP every 15-min step over this step's
+                               actual arrivals; --time_limit caps each joint solve. (Results before 2026-11-28 named
+                               'mpc' are what is now mpc_hourly.)
+    mpc_pasthour               B1 every 15 min, but with the past hour's arrivals as a stand-in bundle
+    mpc_hourly                 B1 as originally: joint LP hourly, past hour's arrivals as the bundle
+    mpc_full                   mpc with the refined forecasts
+    mpc_arr_q90 / _med         mpc + forecast future arrivals of the next 12 h as LP input (forecast/arrival_bundles.py:
+                               the window model's conformal 0.9 bound / its median); they shape the plan, route nothing
+    mpc_arr_oracle             mpc + the TRUE future arrivals, aggregated the same way (upper bound, not deployable)
     dual                       price-coordinated routing (geo_dual.py): Dantzig-Wolfe on B1's joint LP, each site
                                solving only its own LP; reaches B1's optimum
     dual_w<warm>[_r<k>]        dual warm-started (warm = last: the previous hour's prices; index: the index policy's
@@ -50,7 +57,8 @@ def make_geo(args):
     from geo_scenarios import site_configs
     return GeoJobsDC({'sites': site_configs(args.scenario, year=args.year), 'month': args.month,
                       'days_per_episode': args.days, 'target_util': args.util, 'sla_multiplier': args.sla_multiplier,
-                      'rigid_fraction': args.rigid_fraction, 'routing': 'site_queue'})
+                      'rigid_fraction': args.rigid_fraction, 'routing': 'site_queue',
+                      'record_steps': bool(getattr(args, 'trace', False))})
 
 
 def make_method(name, args):
@@ -67,10 +75,41 @@ def make_method(name, args):
                  'screen_meas': {'interval': 'linear', 'refine': 'measure'}}.get(name, {})
         return 'policy', ScreenedIndexPolicy(mode=mode, levels_fine=args.levels_fine, n_samples=args.n_samples, **fc, **kw,
                                              **extra)
-    if name in ('mpc', 'mpc_full'):
+    if name in ('mpc', 'mpc_full', 'mpc_hourly', 'mpc_pasthour', 'mpc_arr_oracle', 'mpc_arr_med') or \
+            re.fullmatch(r'mpc_arr_q\d+', name):
         from geo_mpc import JointMPCPolicy
+        cadence = {'mpc_hourly': dict(coord_every=4, arrivals='past_hour'),
+                   'mpc_pasthour': dict(coord_every=1, arrivals='past_hour')}.get(name, dict(coord_every=1,
+                                                                                       arrivals='current'))
+        fut = {'mpc_arr_oracle': 'oracle', 'mpc_arr_med': 'median'}.get(name)
+        if name.startswith('mpc_arr_q'):
+            fut = name[len('mpc_arr_'):]                      # q<percentile>, e.g. q70, q90, q95
+        if fut:
+            cadence['future_arrivals'] = fut
+            cadence['arrival_model'] = args.arrival_model
         return 'policy', JointMPCPolicy(time_limit=args.time_limit, forecast='refined' if name == 'mpc_full' else 'nominal',
-                                        **fc, **kw)
+                                        **cadence, **fc, **kw)
+    if name in ('dual_fc_step_med', 'dual_fc_class_med', 'index_fc'):   # decomposed planners on forecasts only
+        from geo_mpc_forecast import ForecastDualPolicy, ForecastIndexPolicy
+        w = {'workers': args.workers}
+        if name.startswith('dual'):
+            fut = 'step_median_class' if name == 'dual_fc_class_med' else 'step_median'
+            return 'policy', ForecastDualPolicy(future_arrivals=fut, warm='last', time_limit=args.time_limit, **w, **kw)
+        return 'policy', ForecastIndexPolicy(mode='nominal', **w, **kw)
+    if name == 'mpc_fc_class_med':   # option 1: one forecast bundle per slack class over the 12 h
+        from geo_mpc_forecast import ForecastMPCPolicy
+        return 'policy', ForecastMPCPolicy(future_arrivals='step_median_class', time_limit=args.time_limit,
+                                           workers=args.workers, **kw)
+    if name == 'mpc_fc_step_med_nobundle':   # no bundles anywhere: every real, queued and FORECAST job on its own
+        from geo_mpc_forecast import ForecastMPCPolicy
+        return 'policy', ForecastMPCPolicy(future_arrivals='step_median_jobs', per_job=True,
+                                           time_limit=args.time_limit, workers=args.workers, **kw)
+    m = re.fullmatch(r'mpc_fc_(step_med|med|q\d+)(_jobs)?', name)
+    if m:   # forecasts only: CI forecaster, yesterday's weather, workload forecaster; _jobs: every job on its own
+        from geo_mpc_forecast import ForecastMPCPolicy
+        fut = {'med': 'median', 'step_med': 'step_median'}.get(m.group(1), m.group(1))
+        return 'policy', ForecastMPCPolicy(future_arrivals=fut, per_job=bool(m.group(2)), time_limit=args.time_limit,
+                                           arrival_model=args.arrival_model, workers=args.workers, **kw)
     if name == 'dual_fc':
         from geo_dual_fc import DualForecastPolicy
         return 'policy', DualForecastPolicy(time_limit=args.time_limit, **fc, **kw)
@@ -120,6 +159,18 @@ def run_method(geo, name, args):
             js = np.array(m.stats['joint_s'] or [np.nan])
             out.update({'joint_vars_max': int(max(m.stats['joint_vars'] or [0])), 'joint_s_mean': float(np.nanmean(js)),
                         'joint_s_max': float(np.nanmax(js)), 'timeouts': m.stats['timeouts']})
+        # per-step timings (for the scaling figure): whole decision, stage 1 (routing), stage 2 (site LPs), and the
+        # dual's coordination (computed ideal parallel time, measured wall time, rounds)
+        st = m.stats
+        out['timing'] = {k: [float(v) for v in st[k]] for k in
+                         ('decision_seconds', 'stage1_s', 'stage2_s', 'joint_s', 'dw_site_s', 'dw_master_s',
+                          'dw_wall_s', 'dw_rounds', 'joint_vars') if st.get(k)}
+        out['timing']['setup_lines_s'] = st.get('setup_lines_s')
+        out['workers'] = int(getattr(m, 'workers', 1))
+    log = geo.step_log()
+    if log is not None and getattr(args, 'trace_dir', None):
+        os.makedirs(args.trace_dir, exist_ok=True)
+        np.savez_compressed(os.path.join(args.trace_dir, f'trace_{args.scenario}_s{args.seed}_{name}.npz'), **log)
     out['seconds'] = time.time() - t0
     return out
 
@@ -155,6 +206,14 @@ def main():
                    help="routing admission of the LP methods (geo_index.IndexPolicy); 'latest' meets deadlines")
     p.add_argument('--time_limit', type=float, default=None, help='seconds per hourly joint LP (mpc)')
     p.add_argument('--bound', action='store_true')
+    p.add_argument('--arrival_model', default=None,
+                   help='window workload forecaster for the mpc_arr_* methods (default trained_models/forecast/'
+                        'workload_windows; must hold the quantiles the methods ask for)')
+    p.add_argument('--workers', type=int, default=1,
+                   help='forecast planners (mpc_fc_*, dual_fc_*): processes for the per-site LPs (stage 2, setup, '
+                        'and the dual\'s pricing); set OMP_NUM_THREADS=1')
+    p.add_argument('--trace', action='store_true',
+                   help='save a per-step log (CI, load, battery, setpoint, CO2, routing) as <out_dir>/traces/*.npz')
     p.add_argument('--out_dir', default='')
     p.add_argument('--combine', default='')
     args = p.parse_args()
@@ -163,6 +222,7 @@ def main():
 
     out_dir = args.out_dir or os.path.join('results', 'geo_scaling', datetime.datetime.now().strftime('%Y%m%d-%H%M%S'))
     os.makedirs(out_dir, exist_ok=True)
+    args.trace_dir = os.path.join(out_dir, 'traces') if args.trace else None
     name = f'case_{args.scenario}_m{args.month}_u{args.util}_n{args.sigma24}_s{args.seed}.json'
     path = os.path.join(out_dir, name)
     case = {'args': vars(args), 'methods': {}}

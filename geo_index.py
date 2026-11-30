@@ -68,7 +68,8 @@ class SiteLP:
     site's state; solve() for any amount phi of the extra bundle(s) of jobs and, optionally, another CI forecast.
     `bundle`: None, one dict {'jobs', 'slack'} or a list of them (each gets its own phi: bundle id = list position)."""
 
-    def __init__(self, geo, i, t, H, ci, lines, cap, late_steps=4, bundle=None):
+    def __init__(self, geo, i, t, H, ci, lines, cap, late_steps=4, bundle=None, per_job=False):
+        """per_job=True: every queued job is its own class (no grouping by latest start)."""
         self.i, self.t = i, t
         span = int(np.ceil(geo.trace['max_dur_steps'])) + 1
         W = int(min(H + span, len(ci) - t))
@@ -86,8 +87,9 @@ class SiteLP:
         q = geo.queue(i)
         last = np.floor(geo.latest_start[q] - t + 1e-9).astype(int)
         self.classes = []  # dicts: jobs, last, util, occ, work (load-steps), kind ('queue' or 'bundle')
-        for L in np.unique(last):
-            jobs = q[last == L]
+        groups = ([(q[k:k + 1], last[k]) for k in range(len(q))] if per_job
+                  else [(q[last == L], L) for L in np.unique(last)])
+        for jobs, L in groups:
             u, o = _profiles(size_i[jobs], geo.dur[jobs], span)
             self.classes.append({'jobs': jobs, 'last': int(L), 'util': u, 'occ': o, 'kind': 'queue'})
         # representative bundle(s) (a fraction phi of each must start)
@@ -275,9 +277,12 @@ class IndexPolicy:
                        thinly over many steps; with a high threshold they are dropped and the battery only charges.
     """
 
+    COORD_EVERY = 4  # steps between routing coordinations (cost curves / joint LP / prices): hourly
+
     def __init__(self, window_h=24, slack_edges=(4, 8), levels=4, cooling='envelope', execute_local=True,
                  plan_every=1, cap_margin=0.0, reserve_steps=0, execute_battery=True, bat_threshold=0.1,
                  admission='plan'):
+        self.coord_every = int(self.COORD_EVERY)
         self.plan_every = int(plan_every)
         self.cap_margin = float(cap_margin)
         self.reserve_steps = int(reserve_steps)
@@ -298,11 +303,7 @@ class IndexPolicy:
         T = geo.horizon
         traces = exo_traces(geo, T)
         self.ci = np.stack([tr['ci'] for tr in traces])  # (N, T)
-        if self.cooling == 'envelope':
-            sl, ic, self.best_stpt = envelope_lines(geo, traces, loads=LOADS_FAST, weather_step=0.5)
-        else:
-            sl, ic = tangent_lines(energy_curves(geo, traces, loads=LOADS_FAST, weather_step=0.5))
-            self.best_stpt = None
+        sl, ic, self.best_stpt = self._energy_lines(geo, traces)
         self.lines = (sl, ic)
         _, _, self.A = marginal_table(geo, T + 2)        # fallback routing score (merit)
         self.plans = [None] * geo.n_sites
@@ -310,6 +311,14 @@ class IndexPolicy:
         self.acc = np.zeros((geo.n_sites, len(self.edges) + 1))
         self.started = {}                                  # class plan bookkeeping
         self.stats = {'lp_solves': 0, 'lp_seconds': 0.0, 'replans': 0, 'decision_seconds': [], 'curve_violations': 0}
+
+    def _energy_lines(self, geo, traces):
+        """(slopes, intercepts, best setpoint or None) per site and step from the given traces (a hook: the
+        forecast planners compute it per site in parallel)."""
+        if self.cooling == 'envelope':
+            return envelope_lines(geo, traces, loads=LOADS_FAST, weather_step=0.5)
+        sl, ic = tangent_lines(energy_curves(geo, traces, loads=LOADS_FAST, weather_step=0.5))
+        return sl, ic, None
 
     def _bundle_of(self, slack):
         return np.searchsorted(self.edges, slack, side='right')
@@ -601,7 +610,7 @@ class IndexPolicy:
 
     def act(self, geo):
         t0 = time.time()
-        if geo.t % 4 == 0:
+        if geo.t % self.coord_every == 0:
             self._replan(geo)            # cost curves (and plans) from the state before this step's arrivals
         route = self.route(geo)
         geo.route(route)
